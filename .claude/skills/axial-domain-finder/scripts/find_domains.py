@@ -102,8 +102,7 @@ def main():
     for i, b in res.items():
         if b[2] and (b[2] != df.loc[i, 'domain']) and df.loc[i, 'domain']: df.loc[i, 'alt_domain'] = df.loc[i, 'domain']
         df.loc[i, ['domain_status', 'domain', 'domain_source']] = [b[1] or 'not found', b[2], b[3]]
-    df['have_domain'] = df.domain_status.map(have_domain_from_status)
-    df['website'] = df.apply(lambda r: ('https://' + r.domain) if r.have_domain in ('yes', 'yes (likely)') and r.domain else '', axis=1)
+    recompute_have_domain(df)
     df.to_csv(a.out, index=False)
     print(df.have_domain.value_counts().to_dict())
 

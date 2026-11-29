@@ -16,7 +16,8 @@ Acceptance rules (learned the hard way):
 
 The API key is NOT in any file. It is saved through the secure credential form for the hosts
 google.serper.dev and scrape.serper.dev; the proxy adds the header, so requests are sent without a key.
-Cost: 1 credit per search, 2 per page read.
+Cost: 1 credit per search, 2 per page read. With several query wordings a firm uses up to one credit per wording,
+but it stops at the first believable domain.
 
 Usage: python serper_domains.py search IN.csv OUT.csv
        python serper_domains.py read   IN.csv OUT.csv
@@ -27,23 +28,47 @@ import pandas as pd, requests
 from common import *
 
 
+CREDIT_STOP = False   # set when Serper says the key is out of credits; remaining firms are skipped, not marked 'not found'
+
+def _credit_error(r):
+    global CREDIT_STOP
+    if r.status_code in (400, 402, 403, 429) and 'credit' in r.text.lower():
+        CREDIT_STOP = True
+        return True
+    return False
+
+QUERIES = [
+    '{n} firm',
+    '{n} independent sponsor',
+    '{n} private equity investment firm',
+    '"{n}" acquisitions official website',
+]
+
+def clean_name(name):
+    n = re.sub(r'\b(llc|inc|ltd|lp|l\.p\.|corp|corporation|co)\b\.?', '', name, flags=re.I)
+    return re.sub(r'\s+', ' ', n.replace(',', ' ').replace('.', ' ')).strip()
+
 def serp(q):
+    if CREDIT_STOP: return None
     for _ in range(3):
         try:
             r = requests.post('https://google.serper.dev/search', json={'q': q, 'num': 8, 'gl': 'us'},
                               headers={'Content-Type': 'application/json'}, timeout=20)
             if r.status_code == 200: return r.json().get('organic', [])
+            if _credit_error(r): return None
             time.sleep(2)
         except Exception:
             time.sleep(2)
     return []
 
 def scrape(dom):
+    if CREDIT_STOP: return None
     for _ in range(2):
         try:
             r = requests.post('https://scrape.serper.dev', json={'url': f'https://{dom}/'},
                               headers={'Content-Type': 'application/json'}, timeout=45)
             if r.status_code == 200: return r.json().get('text', '') or ''
+            if _credit_error(r): return None
             if r.status_code in (429, 500, 502, 503): time.sleep(3)
             else: return None
         except Exception:
@@ -86,28 +111,33 @@ def apex(h):
     p = h.split('.')
     return '.'.join(p[-3:]) if len(p) >= 3 and p[-2] in ('co', 'com', 'org', 'net') else '.'.join(p[-2:])
 
-def search_one(row):
+def search_one(row, nq=len(QUERIES)):
     name, desc = row['firm_name'], row['description']
-    res = serp(f'"{name}" independent sponsor acquisitions official website')
-    cands, seen = [], set()
-    for rk, o in enumerate(res, 1):
-        h = host(o.get('link', '')); a = apex(h)
-        if not h or any(a == s or h.endswith('.' + s) for s in SKIP) or a in seen: continue
-        seen.add(a); cands.append((rk, a, o.get('title', ''), o.get('snippet', '')))
+    n = clean_name(name)
     dist = distinctive(name); best = None
-    for rk, a, title, snip in cands[:3]:
-        sc = fetch_score(a, name, desc)
-        ev = (title + ' ' + snip).lower(); serp_name = all(x in ev for x in dist)
-        if sc is None:
-            if serp_name and rk <= 2: cur = ('likely', a, rk, 0, 'Google result; page not read')
-            else: continue
-        else:
-            lab, ov, pts = sc
-            bonus = (1 if serp_name else 0) + (1 if rk == 1 else 0)
-            if lab == 'confirmed' and pts + bonus < 3: lab = 'likely'
-            if lab == 'no match': continue
-            cur = (lab, a, rk, ov, f'Google rank {rk}, description match {ov}')
-        if best is None or rank(cur[0]) > rank(best[0]) or (rank(cur[0]) == rank(best[0]) and cur[2] < best[2]): best = cur
+    for qi, tpl in enumerate(QUERIES[:nq]):
+        res = serp(tpl.format(n=n))
+        if res is None: return 'SKIPPED' if best is None else best
+        cands, seen = [], set()
+        for rk, o in enumerate(res, 1):
+            h = host(o.get('link', '')); a = apex(h)
+            if not h or any(a == s_ or h.endswith('.' + s_) for s_ in SKIP) or a in seen: continue
+            seen.add(a); cands.append((rk, a, o.get('title', ''), o.get('snippet', '')))
+        for rk, a, title, snip in cands[:3]:
+            sc = fetch_score(a, name, desc)
+            ev = (title + ' ' + snip).lower(); serp_name = all(x in ev for x in dist)
+            if sc is None:
+                if serp_name and rk <= 2: cur = ('likely', a, rk, 0, f'Google rank {rk}, query {qi+1}; page not read')
+                else: continue
+            else:
+                lab, ov, pts = sc
+                bonus = (1 if serp_name else 0) + (1 if rk == 1 else 0)
+                if lab == 'confirmed' and pts + bonus < 3: lab = 'likely'
+                if lab == 'no match': continue
+                cur = (lab, a, rk, ov, f'Google rank {rk}, query {qi+1}, description match {ov}')
+            if best is None or rank(cur[0]) > rank(best[0]) or (rank(cur[0]) == rank(best[0]) and cur[2] < best[2]): best = cur
+        # stop early when a good, believable domain was found: saves credits
+        if best and rank(best[0]) >= 2 and accept(name, best[1], best[0], best[3]): break
     return best
 
 def accept(name, dom, lab, ov):
@@ -127,14 +157,20 @@ def apply(df, i, dom, lab, source):
         df.loc[i, 'alt_domain'] = dom; return
     df.loc[i, ['domain', 'domain_status', 'domain_source']] = [dom, status, source]
 
+NQ = len(QUERIES)
+
+ONLY = ('no', 'maybe')
+
 def phase_search(df, workers):
-    todo = [i for i in df.index if df.loc[i, 'have_domain'] in ('no', 'maybe')]
+    todo = [i for i in df.index if df.loc[i, 'have_domain'] in ONLY]
     print('searching', len(todo), 'firms', flush=True)
     with cf.ThreadPoolExecutor(workers) as ex:
-        res = dict(zip(todo, ex.map(lambda i: search_one(df.loc[i]), todo)))
+        res = dict(zip(todo, ex.map(lambda i: search_one(df.loc[i], NQ), todo)))
     n = 0
+    skipped = sum(1 for b in res.values() if b == 'SKIPPED')
+    if skipped: print(f'STOPPED: Serper is out of credits. {skipped} firms were NOT searched (they keep their old status).', flush=True)
     for i, b in res.items():
-        if not b: continue
+        if not b or b == 'SKIPPED': continue
         lab, dom, rk, ov, note = b
         if not accept(df.loc[i, 'firm_name'], dom, lab, ov): continue
         if rank(df.loc[i, 'domain_status']) >= rank(lab) and df.loc[i, 'domain'] == dom: continue
@@ -175,13 +211,17 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument('phase', choices=['search', 'read']); ap.add_argument('inp'); ap.add_argument('out')
     ap.add_argument('--workers', type=int, default=8)
+    ap.add_argument('--only', default='no,maybe', help="which have_domain values to search, e.g. 'no' to save credits")
+    ap.add_argument('--queries', type=int, default=len(QUERIES), help='how many query wordings to try per firm (1 credit each)')
     a = ap.parse_args()
+    global NQ, ONLY
+    NQ = a.queries
+    ONLY = tuple(x.strip() for x in a.only.split(','))
     df = pd.read_csv(a.inp, dtype=str).fillna('')
     for c in ('domain', 'alt_domain', 'domain_status', 'domain_source', 'have_domain', 'website'):
         if c not in df: df[c] = ''
     (phase_search if a.phase == 'search' else phase_read)(df, a.workers)
-    df['have_domain'] = df.domain_status.map(have_domain_from_status)
-    df['website'] = df.apply(lambda r: ('https://' + r.domain) if r.have_domain in ('yes', 'yes (likely)') and r.domain else '', axis=1)
+    recompute_have_domain(df)
     df.to_csv(a.out, index=False)
     print(df.have_domain.value_counts().to_dict())
 

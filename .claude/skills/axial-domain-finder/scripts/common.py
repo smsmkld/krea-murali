@@ -70,5 +70,19 @@ def rank(status):
     return 0
 
 def have_domain_from_status(status):
+    """yes / yes (likely) / maybe / no. A domain that exists but could not be confirmed is 'maybe', not 'no'."""
     r = rank(status)
-    return 'yes' if r == 3 else 'yes (likely)' if r == 2 else 'maybe' if r == 1 else 'no'
+    if r == 3: return 'yes'
+    if r == 2: return 'yes (likely)'
+    s = status or ''
+    if r == 1 or s.startswith(('ambiguous', 'blocked')): return 'maybe'
+    return 'no'
+
+def recompute_have_domain(df):
+    """Set have_domain and website from domain_status, keeping any downgrade made by final_check.py."""
+    df['have_domain'] = df.domain_status.map(have_domain_from_status)
+    if 'final_check' in df:
+        bad = df.final_check.str.startswith(('dead', 'problem')) & df.have_domain.isin(['yes', 'yes (likely)'])
+        df.loc[bad, 'have_domain'] = 'maybe'
+    df['website'] = df.apply(lambda r: ('https://' + r.domain) if r.have_domain in ('yes', 'yes (likely)') and r.domain else '', axis=1)
+    return df
